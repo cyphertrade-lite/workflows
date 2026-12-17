@@ -15,6 +15,16 @@ Reusable GitHub Actions workflows for **CypherLite** services.
 ssh root@167.233.107.69 'cd /root/cypherlite && docker compose pull <service> && docker compose up -d <service>'
 ```
 
+## Release builds
+
+Each release has its own `CARGO_HOME` and target dir under `$RUNNER_TEMP`, compiles without
+a wrapper or an Actions cache, and runs `docker build --pull --no-cache`.
+
+If the service has a committed `Cargo.lock`, it must match `Cargo.toml`; otherwise the release
+stops at `Fetch dependencies`. To refresh it, run `cargo metadata` (it adds what is missing and
+keeps the other versions), commit `Cargo.lock` and tag again. A service without `Cargo.lock`
+still builds, with a warning.
+
 ## Wiring a service
 
 `.github/workflows/release-ci.yml` in the service repo:
