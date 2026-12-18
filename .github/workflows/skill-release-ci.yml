@@ -42,6 +42,16 @@ on:
         description: "GitHub PAT with read access to private Rust deps (ITYFT/* + cyphertrade-lite/*) and submodules"
         required: true
 
+permissions:
+  contents: read
+
+# A release build is self-contained (SKILLTRADE-1072):
+#   - CARGO_HOME and the target dir are new directories under RUNNER_TEMP;
+#   - no compiler wrapper and no Actions cache;
+#   - dependencies come from one step, `cargo fetch`; after it everything runs `--frozen`;
+#   - the PAT is given to checkout and to `cargo fetch`. It is not given to the build,
+#     the tests or docker.
+# Please do not add a cache here.
 jobs:
   build-and-push:
     runs-on: self-hosted
@@ -53,75 +63,52 @@ jobs:
       REGISTRY: ghcr.io
       NAMESPACE: cyphertrade-lite
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      # A release compiles without a wrapper.
+      RUSTC_WRAPPER: ""
 
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           token: ${{ secrets.CI_GITHUB_PAT }}
+          # No later step logs in to git.
+          persist-credentials: false
 
-      # ⚠️ AFTER checkout, NOT before, and this ordering is the whole fix.
-      #
-      # `actions/checkout` ends by writing a GLOBAL
-      # `http.https://github.com/.extraheader AUTHORIZATION: basic ...` and by
-      # running `--unset-all url.https://github.com/.insteadOf`. Anything this
-      # step does first is therefore either wiped or left competing with that
-      # header, and a request carrying both a header and URL userinfo is what
-      # github answered `Repository not found` to all morning — while checkout's
-      # own fetches, including the private `proto` submodule, succeeded on the
-      # same token in the same job.
-      #
-      # So: drop checkout's global header (its own work is done by now, and the
-      # local one it set on this repo is untouched), then rewrite the URL. Proved
-      # in CI on 2026-10-01 — `credential.helper store` FAILED and the same token
-      # inline in the URL fetched the same private repo in the same shell.
-      - name: Configure git auth for private cargo deps
-        env:
-          T: ${{ secrets.CI_GITHUB_PAT }}
+      - name: Create this job's own cargo home and target dir
         run: |
-          # ⚠️ THE RUNNER'S HOME IS PERSISTENT ACROSS JOBS. These are
-          # self-hosted containers, so ~/.gitconfig and ~/.git-credentials
-          # SURVIVE, and every run has been appending to them. Proved in CI on
-          # 2026-10-01: a plain `git config --global url.<...>.insteadOf` died
-          # with `error: cannot overwrite multiple values with a single value`
-          # (exit 5), and `ls` showed a ~/.git-credentials left by an earlier
-          # job that day.
-          #
-          # That is also why this looked like a dead token for hours. Each
-          # DISTINCT token makes its own `url.https://x-access-token:<token>@...`
-          # key, so a stale one keeps its own rewrite rule for
-          # `https://github.com/` and can win the match — authenticating every
-          # cargo fetch with an expired credential, which github answers
-          # `Repository not found`.
-          #
-          # So scrub first, then set exactly one rule. The job must not depend on
-          # what any previous job left behind.
-          # ⚠️ --unset-all ON THE KEY, not --remove-section on the section.
-          # The section form was tried first and did NOT remove the header;
-          # `--unset-all` on the exact key did, proved on a clean hosted runner
-          # on 2026-10-01 where the fetch went from `Repository not found` to
-          # `FETCH=ok` in the same step.
-          #
-          # THIS HEADER IS THE WHOLE BUG. `actions/checkout` leaves a GLOBAL
-          # `http.https://github.com/.extraheader AUTHORIZATION: basic ...`
-          # behind, so every later fetch carries BOTH that header and the
-          # credential in the rewritten URL — and github answers a request with
-          # two credentials `Repository not found`. That is why the one isolated
-          # job that ever succeeded was the one with no checkout in it.
-          git config --global --unset-all http.https://github.com/.extraheader || true
-          for k in $(git config --global --name-only --get-regexp '^url\..*\.insteadof$' 2>/dev/null || true); do
-            git config --global --unset-all "$k" 2>/dev/null || true
-          done
-          git config --global --unset-all credential.helper 2>/dev/null || true
-          rm -f "$HOME/.git-credentials"
-
-          git config --global url."https://x-access-token:$T@github.com/".insteadOf "https://github.com/"
-          git config --global --add url."https://x-access-token:$T@github.com/".insteadOf "git@github.com:"
-
-          echo "--- effective url rewrites, credentials masked ---"
-          git config --global --get-regexp '^url\.' | sed -E 's#(://[^:]*:)[^@]*@#\1***@#g'
+          set -euo pipefail
+          work="$(mktemp -d "${RUNNER_TEMP}/release-XXXXXXXX")"
+          mkdir "$work/cargo" "$work/target"
+          {
+            echo "DEFAULT_CARGO_HOME=${CARGO_HOME:-}"
+            echo "RELEASE_WORK=$work"
+            echo "CARGO_HOME=$work/cargo"
+            echo "CARGO_TARGET_DIR=$work/target"
+          } >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
+
+      # The directories are this job's own, the toolchain is the one of the runner image,
+      # and no setting replaces or wraps the compiler.
+      - name: Check the build environment
+        run: |
+          set -euo pipefail
+          fail=0
+          under() { case "$(readlink -f "$1")/" in "$(readlink -f "$2")"/*) return 0 ;; *) return 1 ;; esac; }
+          for p in "$CARGO_HOME" "$CARGO_TARGET_DIR"; do
+            echo "$p"
+            under "$p" "$RUNNER_TEMP" || { echo "::error::$p is not under RUNNER_TEMP"; fail=1; }
+          done
+          for p in "$(command -v cargo)" "$(command -v rustc)" "$(rustc --print sysroot)"; do
+            echo "$p -> $(readlink -f "$p")"
+            if [ -n "$DEFAULT_CARGO_HOME" ] && under "$p" "$(dirname "$DEFAULT_CARGO_HOME")"; then
+              echo "::error::$p is not the toolchain of the runner image"; fail=1
+            fi
+          done
+          for v in RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTC RUSTFLAGS; do
+            if [ -n "${!v:-}" ]; then echo "::error::$v must be empty in a release build"; fail=1; fi
+          done
+          exit "$fail"
 
       - name: Get the version
         run: |
@@ -129,28 +116,66 @@ jobs:
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "CARGO_VERSION=${VERSION#v}" >> "$GITHUB_ENV"
 
-      - name: Update version in Cargo.toml
-        run: sed -i -e 's/^version = .*/version = "'"${CARGO_VERSION}"'"/' Cargo.toml
+      # Git is configured through the environment of this step, as in feature-ci.yml, and
+      # reads no config file: on 2026-10-01 rules left in the global config made github
+      # answer `Repository not found`.
+      - name: Fetch dependencies
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: "url.https://x-access-token:${{ secrets.CI_GITHUB_PAT }}@github.com/.insteadOf"
+          GIT_CONFIG_VALUE_0: "https://github.com/"
+          GIT_CONFIG_KEY_1: "url.https://x-access-token:${{ secrets.CI_GITHUB_PAT }}@github.com/.insteadOf"
+          GIT_CONFIG_VALUE_1: "git@github.com:"
+        run: |
+          set -euo pipefail
+          if [ -n "$(git ls-files Cargo.lock)" ]; then
+            if ! cargo fetch --locked; then
+              echo "::error::cargo fetch --locked failed. If cargo says above that it cannot update the lock file,"
+              echo "::error::Cargo.lock does not match Cargo.toml: run 'cargo metadata' locally, commit Cargo.lock, tag again."
+              exit 1
+            fi
+          else
+            echo "::warning::No Cargo.lock in this repository: this release resolves its dependencies afresh."
+            cargo fetch
+          fi
+
+      # The tag's version goes into Cargo.toml and into this package's own entry in
+      # Cargo.lock; nothing else in the lock may move.
+      - name: Update version in Cargo.toml and Cargo.lock
+        run: |
+          set -euo pipefail
+          cp Cargo.lock "$RELEASE_WORK/Cargo.lock.fetched"
+          sed -i -e 's/^version = .*/version = "'"${CARGO_VERSION}"'"/' Cargo.toml
+          cargo update --workspace --offline
+          moved="$(diff "$RELEASE_WORK/Cargo.lock.fetched" Cargo.lock | grep '^[<>]' | grep -vE '^[<>] version = ' || true)"
+          if [ -n "$moved" ]; then
+            echo "::error::Setting the version changed more than the version in Cargo.lock:"
+            echo "$moved"
+            exit 1
+          fi
 
       - name: Install Protoc
         uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: cyphertrade-lite-release
-          cache-all-crates: true
-          # Preserve toolchain binaries in the persistent Cargo home shared by runners.
-          cache-bin: "false"
-
       - name: Run unit tests
         if: ${{ inputs.UNITS }}
-        run: cargo test --release --all
+        run: cargo test --release --all --frozen
 
       - name: Build (release)
-        run: cargo build --release
+        run: cargo build --release --frozen
+
+      # The Dockerfiles copy ./target/release/<binary> from the checkout.
+      - name: Put the binary where the Dockerfile expects it
+        run: |
+          set -euo pipefail
+          rm -rf target
+          mkdir -p target/release
+          find "$CARGO_TARGET_DIR/release" -maxdepth 1 -type f -executable -exec cp -t target/release {} +
+          sha256sum target/release/*
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -162,7 +187,7 @@ jobs:
       - name: Docker build and push (binary copied in — no build in Docker)
         run: |
           IMAGE="${REGISTRY}/${NAMESPACE}/${{ inputs.IMAGE_NAME }}"
-          docker build \
+          docker build --pull --no-cache \
             --build-arg app_version="${VERSION}" \
             --build-arg app_compilation_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -t "${IMAGE}:${VERSION}" \
@@ -175,3 +200,9 @@ jobs:
         run: |
           echo "Pushed ${REGISTRY}/${NAMESPACE}/${{ inputs.IMAGE_NAME }}:${VERSION} (+ :latest)"
           echo "Deploy MANUALLY: ssh root@167.233.107.69 'cd /root/cypherlite && docker compose pull ${{ inputs.IMAGE_NAME }} && docker compose up -d ${{ inputs.IMAGE_NAME }}'"
+
+      - name: Remove this job's cargo home and build output
+        if: ${{ always() }}
+        run: |
+          rm -rf target
+          if [ -n "${RELEASE_WORK:-}" ]; then rm -rf -- "$RELEASE_WORK"; fi

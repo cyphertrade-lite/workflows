@@ -26,6 +26,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   build-and-push:
     runs-on: self-hosted
@@ -39,6 +42,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # No later step logs in to git.
+          persist-credentials: false
 
       - name: Get the version
         run: echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
@@ -58,7 +64,8 @@ jobs:
           # GIT_SHA / APP_VERSION let an image stamp its build into the bundle
           # (skill-mobile-app maps them to EXPO_PUBLIC_*); repos whose
           # Dockerfile has no matching ARG just ignore them.
-          docker build \
+          # --pull --no-cache: a release pulls its base images and runs every step.
+          docker build --pull --no-cache \
             --build-arg "GIT_SHA=${GITHUB_SHA}" \
             --build-arg "APP_VERSION=${VERSION}" \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
