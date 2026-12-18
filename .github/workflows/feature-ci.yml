@@ -251,3 +251,17 @@ jobs:
           # URL, so the role must be able to CREATE DATABASE — the default superuser is.
           export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres"
           cargo test --all --features db-tests
+
+      # A release uses the committed Cargo.lock as it is, so it has to match Cargo.toml.
+      # Cargo adds missing entries while it builds; if it had to, the file differs here.
+      - name: Cargo.lock matches Cargo.toml
+        run: |
+          if [ -z "$(git ls-files Cargo.lock)" ]; then
+            echo "No committed Cargo.lock, nothing to check."
+            exit 0
+          fi
+          if ! git diff --exit-code -- Cargo.lock; then
+            echo "::error::Cargo.lock does not match Cargo.toml. Run 'cargo metadata' and commit Cargo.lock."
+            exit 1
+          fi
+          echo "Cargo.lock matches Cargo.toml."
